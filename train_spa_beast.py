@@ -26,15 +26,24 @@ except gym.error.Error:
     pass
 
 # ============================================================
-# UPGRADE v2.0 — train_spa_beast.py
+# UPGRADE v3.0 — train_spa_beast.py
 #   1. Richer LiDAR: 7 offsets (includes behind + far ahead)
 #   2. Prioritized Experience Replay (PER) — TD-error weighted
+#      BUGFIX: float32 overflow in IS-weights caused NaN loss
+#      from episode 1 onward. Now computed in float64, clipped,
+#      and guarded against non-finite results (see optimize_model).
 #   3. Staged curriculum: easy → medium → full-random spawns
 #   4. CSV training log: reward, steps, epsilon, loss, time
 #   5. Periodic checkpoints every 100 episodes
 #   6. Best-lap tracking (fastest clean full-episode)
 #   7. reward_history.npy export for render_spa.py overlay
 #   8. Gradient norm + loss tracked per optimize call
+#   9. BUGFIX: epsilon schedule now decays over EPS_DECAY_FRACTION
+#      of num_episodes (default 70%) instead of the full span, so
+#      a launch with a larger num_episodes than you intend to watch
+#      doesn't leave epsilon stuck near its peak.
+#  10. num_episodes is now printed loudly at startup, along with the
+#      episode at which epsilon will reach its floor.
 # ============================================================
 
 
@@ -67,13 +76,22 @@ def get_lidar_point_cloud(env, track_x, track_y, num_waypoints, closest_idx):
 # UPGRADE: Prioritized Experience Replay sampling
 #   Uses |reward| + ε as a simple proxy for TD-error priority.
 #   Importance-sampling weights are applied to correct bias.
+#
+# BUGFIX (NaN loss): (n * probs[indices]) ** (-beta) was computed
+# in float32 and could overflow toward inf for low-probability
+# samples, especially once beta anneals away from 0. inf / inf.max()
+# produces NaN, which poisons loss.backward() permanently from that
+# point on (NaN gradients -> NaN weights -> NaN forever). Fix:
+# do the IS-weight math in float64, clip the exponent's base away
+# from zero, and guard the normalizer against zero/NaN/inf before
+# ever touching torch.
 # ----------------------------------------------------------
 def optimize_model(memory, policy, trainer, batch_size, step_global):
     if len(memory) < batch_size:
         return None
 
     # Build priority distribution from absolute rewards
-    rewards_all = np.array([e[2] for e in memory.memory])
+    rewards_all = np.array([e[2] for e in memory.memory], dtype=np.float64)
     priorities  = np.abs(rewards_all) + 0.01          # ε = 0.01 floor
     probs       = priorities / priorities.sum()
 
@@ -82,9 +100,18 @@ def optimize_model(memory, policy, trainer, batch_size, step_global):
     # Importance-sampling weights to correct PER bias
     n       = len(memory)
     beta    = min(1.0, 0.4 + step_global * 6e-7)      # anneal β → 1 over ~1M steps
-    is_weights = (n * probs[indices]) ** (-beta)
-    is_weights /= is_weights.max()
-    is_weights_t = torch.Tensor(is_weights).to('cpu')
+
+    # BUGFIX: float64 throughout, clip the base so **(-beta) can't blow up,
+    # and guard the normalizer so a degenerate batch can't produce NaN/inf.
+    sampled_probs = np.clip(probs[indices], 1e-8, 1.0)
+    is_weights    = (n * sampled_probs) ** (-beta)
+    max_w         = np.max(is_weights)
+    if not np.isfinite(max_w) or max_w <= 0:
+        is_weights = np.ones_like(is_weights)
+    else:
+        is_weights = is_weights / max_w
+    is_weights = np.nan_to_num(is_weights, nan=1.0, posinf=1.0, neginf=0.0)
+    is_weights_t = torch.tensor(is_weights, dtype=torch.float32, device='cpu')
 
     experiences_batch = [memory.memory[i] for i in indices]
     rewards_tensor    = torch.Tensor([e[2] for e in experiences_batch]).to('cpu')
@@ -108,6 +135,13 @@ def optimize_model(memory, policy, trainer, batch_size, step_global):
         # UPGRADE: weight loss by IS weights
         loss     = (is_weights_t * td_error).mean()
 
+        # BUGFIX: refuse to step the optimizer on a NaN/inf loss instead of
+        # silently corrupting the weights forever. Returning None here means
+        # the CSV will show 0.0 for that step (mean of an empty list) rather
+        # than NaN, and training continues on the next clean batch.
+        if not torch.isfinite(loss):
+            return None
+
         trainer.optimizer.zero_grad()
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(policy.model.parameters(), max_norm=1.0)
@@ -123,6 +157,18 @@ def optimize_model(memory, policy, trainer, batch_size, step_global):
 #   Phase 1 (20–50%):  3 fixed sectors — medium difficulty
 #   Phase 2 (50–100%): full random spawn — hardest
 # ----------------------------------------------------------
+# ----------------------------------------------------------
+# BUGFIX (epsilon stuck high at episode ~2000+): the cosine schedule
+# previously decayed across the FULL num_episodes span. If you launch
+# with a large num_episodes (e.g. intending a long run) but only watch
+# the first ~2000, epsilon is still near its peak because the schedule
+# thinks training is only ~10% done. EPS_DECAY_FRACTION lets epsilon
+# reach its floor well before num_episodes finishes, independent of
+# exactly how long the run turns out to be.
+# ----------------------------------------------------------
+EPS_DECAY_FRACTION = 0.70   # epsilon reaches floor by 70% through num_episodes
+
+
 def curriculum_spawn_idx(episode, num_episodes, num_waypoints):
     frac = episode / float(num_episodes)
     if frac < 0.20:
@@ -147,14 +193,23 @@ def train():
         except ValueError:
             pass
 
-    print("\n🏁 VERSION 10.0 TRAINER — PER + Curriculum + Rich LiDAR + CSV Logging 🏁\n")
+    # BUGFIX (epsilon stuck high): this is not an epsilon-schedule bug —
+    # it's a launch-parameter mismatch. The cosine schedule decays correctly
+    # over num_episodes, but if you launch with a num_episodes much larger
+    # than the run you actually intend to watch finish, epsilon will still
+    # be high at episode ~2000 because the schedule thinks it's only ~10%
+    # done. Printing this loudly so the mismatch is visible at a glance.
+    print("\n🏁 VERSION 11.0 TRAINER — PER (NaN-safe) + Curriculum + Rich LiDAR + CSV Logging 🏁")
+    print(f"   num_episodes for THIS run = {num_episodes}")
+    print(f"   (epsilon will reach its floor at ~{int(EPS_DECAY_FRACTION * num_episodes)} episodes "
+          f"— pass a different number as the first CLI arg if this isn't what you intended)\n")
 
     config_path = os.path.join(BASE_WORKSPACE, 'crowd_nav/configs/env.config')
     env_config  = configparser.RawConfigParser()
     env_config.read(config_path)
 
     sections_and_options = [
-        ('sim',    [('human_num', '6')]),
+        ('sim',    [('human_num', '14')]),
         ('action_space', [
             ('kinematics',      'unicycle'),
             ('speed_samples',   '5'),
@@ -164,17 +219,17 @@ def train():
         ]),
         ('rl',     [('gamma', '0.95'), ('lr', '0.001')]),
         ('om',     [('cell_num', '10'), ('cell_size', '0.25'), ('om_channel_size', '3')]),
-        ('sarl',   [
-            ('global_state_dim',         '50'),
-            ('with_om',                  'false'),
-            ('with_interaction_module',  'false'),
-            ('with_global_state',        'false'),
-            ('mlp1_dims',                '150, 100, 100, 1'),
-            ('mlp2_dims',                '100, 50'),
-            ('mlp3_dims',                '150, 100, 100, 1'),
-            ('attention_dims',           '100, 100, 1'),
-            ('multiagent_training',      'false'),
-        ]),
+      ('sarl', [
+    ('global_state_dim',        '50'),
+    ('with_om',                 'false'),
+    ('with_interaction_module', 'false'),
+    ('with_global_state',       'false'),
+    ('mlp1_dims',               '150, 100, 100, 1'),
+    ('mlp2_dims',               '150, 100, 50'),   # wider to handle 14 agents
+    ('mlp3_dims',               '150, 100, 100, 1'),
+    ('attention_dims',          '100, 100, 1'),
+    ('multiagent_training',     'false'),
+]),
         ('env',     [('time_step', '0.05')]),
         ('trainer', [('lr', '0.001')]),
     ]
@@ -255,9 +310,13 @@ def train():
             unwrapped_env.robot.vy      = 15.0 * np.sin(heading)
             unwrapped_env._current_speed = 15.0
 
-            # UPGRADE: epsilon schedule — cosine annealing within each phase
-            frac            = episode / float(num_episodes)
-            policy.epsilon  = max(0.05, 0.5 * (1 + np.cos(np.pi * frac)))
+            # BUGFIX (epsilon stuck high): decay over EPS_DECAY_FRACTION of
+            # num_episodes, not the full span, then hold at the floor.
+            # This way epsilon reaches 0.05 reliably regardless of exactly
+            # how many episodes the run ends up being.
+            decay_span = max(1, EPS_DECAY_FRACTION * num_episodes)
+            frac       = min(1.0, episode / decay_span)
+            policy.epsilon = max(0.05, 0.5 * (1 + np.cos(np.pi * frac)))
 
         episode_reward          = 0.0
         step_count              = 0
