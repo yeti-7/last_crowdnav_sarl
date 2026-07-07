@@ -25,6 +25,14 @@ try:
 except gym.error.Error:
     pass
 
+# PERF FIX: on a CPU-only, 8GB-RAM machine, PyTorch's default thread pool
+# (often one thread per logical core -- 20 on a 12th-gen i7 with its P+E
+# core layout) causes heavy context-switching overhead for these small
+# MLP forward passes, which are individually tiny. Capping threads keeps
+# each optimizer/predict call from fighting itself for cache and RAM
+# bandwidth. 4 is a reasonable default; raise it if you have more headroom.
+torch.set_num_threads(4)
+
 # ============================================================
 # UPGRADE v3.0 — train_spa_beast.py
 #   1. Richer LiDAR: 7 offsets (includes behind + far ahead)
@@ -62,7 +70,13 @@ def get_lidar_point_cloud(env, track_x, track_y, num_waypoints, closest_idx):
         nx, ny   = track_x[idx_next], track_y[idx_next]
         heading  = np.arctan2(ny - cy, nx - cx)
         perp     = heading + np.pi / 2.0
-        w        = env.CORRIDOR_HALF_WIDTH
+        # PERF/ACCURACY FIX: was env.CORRIDOR_HALF_WIDTH, a single flat
+        # scalar. Track width is now real per-point data from Spa.csv
+        # (varies ~7.9m-16.4m by corner), so look up the width AT THIS
+        # LIDAR OFFSET specifically -- a lidar ray cast 35 waypoints ahead
+        # into a narrow chicane should report a narrow wall, not the track
+        # average.
+        w = env._half_width[idx]
 
         for side in [+1.0, -1.0]:
             wx = cx + side * w * np.cos(perp)
@@ -86,14 +100,37 @@ def get_lidar_point_cloud(env, track_x, track_y, num_waypoints, closest_idx):
 # from zero, and guard the normalizer against zero/NaN/inf before
 # ever touching torch.
 # ----------------------------------------------------------
+_per_cache = {'probs': None, 'len': 0, 'calls_since_refresh': 0}
+PER_REFRESH_EVERY = 20   # rebuild the priority distribution every N optimizer calls
+
+
 def optimize_model(memory, policy, trainer, batch_size, step_global):
     if len(memory) < batch_size:
         return None
 
-    # Build priority distribution from absolute rewards
-    rewards_all = np.array([e[2] for e in memory.memory], dtype=np.float64)
-    priorities  = np.abs(rewards_all) + 0.01          # ε = 0.01 floor
-    probs       = priorities / priorities.sum()
+    # PERF FIX: rebuilding `priorities`/`probs` over the ENTIRE replay
+    # buffer (up to capacity=100000) on every single optimizer call was
+    # pure overhead unrelated to learning — a fresh O(n) numpy pass every
+    # ~32 env steps. The reward distribution shifts slowly relative to
+    # how often optimize_model() runs, so we refresh this every
+    # PER_REFRESH_EVERY calls instead of every call. Sampling itself
+    # (np.random.choice) still happens fresh every call — only the
+    # probability distribution it samples from is cached/refreshed.
+    need_refresh = (
+        _per_cache['probs'] is None
+        or _per_cache['len'] != len(memory)
+        or _per_cache['calls_since_refresh'] >= PER_REFRESH_EVERY
+    )
+    if need_refresh:
+        rewards_all = np.array([e[2] for e in memory.memory], dtype=np.float64)
+        priorities  = np.abs(rewards_all) + 0.01          # ε = 0.01 floor
+        probs       = priorities / priorities.sum()
+        _per_cache['probs'] = probs
+        _per_cache['len']   = len(memory)
+        _per_cache['calls_since_refresh'] = 0
+    else:
+        probs = _per_cache['probs']
+        _per_cache['calls_since_refresh'] += 1
 
     indices = np.random.choice(len(memory), batch_size, replace=False, p=probs)
 
@@ -120,14 +157,26 @@ def optimize_model(memory, policy, trainer, batch_size, step_global):
     current_values = []
     for s_tup in [e[0] for e in experiences_batch]:
         j_s = JointState(s_tup[0], s_tup[1])
-        current_values.append(policy.model(policy.transform(j_s).unsqueeze(0)))
-    current_values = torch.cat(current_values).squeeze(-1)
+        current_values.append(policy.transform(j_s))
+    # PERF FIX: stack the per-sample transformed tensors into ONE batch
+    # and run policy.model() once, instead of once per sample.
+    # VERIFIED against the actual SARL source (ValueNetwork.forward in
+    # sarl.py): it slices state[:, 0, :self_state_dim] and reshapes via
+    # size[0]/size[1]/size[2], confirming every batch row is processed
+    # independently with no cross-row mixing — so stacking N single-sample
+    # transform() outputs and calling model() once is mathematically
+    # identical to calling model() N times, just faster.
+    # NOT verified the same way for --policy cadrl or --policy lstm_rl —
+    # CADRL's ValueNetwork.forward() is a flat MLP with no batch-shape
+    # slicing logic, so this should be fine too, but if you hit a shape
+    # error switching policies, that's the first place to look.
+    current_values = policy.model(torch.stack(current_values)).squeeze(-1)
 
     next_values = []
     for ns_tup in [e[3] for e in experiences_batch]:
         n_j_s = JointState(ns_tup[0], ns_tup[1])
-        next_values.append(policy.model(policy.transform(n_j_s).unsqueeze(0)))
-    next_values = torch.cat(next_values).squeeze(-1)
+        next_values.append(policy.transform(n_j_s))
+    next_values = policy.model(torch.stack(next_values)).squeeze(-1)
 
     if current_values.numel() == rewards_tensor.numel():
         targets  = rewards_tensor + (1.0 - dones_tensor) * 0.95 * next_values.detach()
@@ -185,13 +234,46 @@ def curriculum_spawn_idx(episode, num_episodes, num_waypoints):
 
 
 def train():
-    DEFAULT_EPISODES = 2000
-    num_episodes     = DEFAULT_EPISODES
-    if len(sys.argv) > 1:
-        try:
-            num_episodes = int(sys.argv[1])
-        except ValueError:
-            pass
+    import argparse
+    parser = argparse.ArgumentParser(description='Train SARL/CADRL/LSTM-RL on the Spa track (CrowdSim-based)')
+    parser.add_argument('num_episodes', type=int, nargs='?', default=2000,
+                         help='Number of episodes for this run (positional, unchanged from before)')
+    # BUGFIX (this replaces the previous perf-only reasoning, which was
+    # WRONG): `cadrl`'s own transform() -- crowd_nav/policy/cadrl.py line
+    # ~231 -- hard-codes `assert len(state.human_states) == 1`. It is
+    # built for exactly one nearby agent. This project's lidar feeds the
+    # policy 14 human_states per step (7 track-boundary offsets x both
+    # walls), so `cadrl` was never actually compatible with this
+    # environment's observation design -- it crashes with an
+    # AssertionError the first time predict() tries to record a training
+    # experience, no matter how fast the machine is. `sarl` and `lstm_rl`
+    # both subclass MultiHumanRL, whose transform() loops over however
+    # many human_states it's given with no such restriction, so either
+    # works correctly here. `lstm_rl` is the right lighter-than-sarl
+    # default: no pairwise attention mechanism (uses an LSTM over the 14
+    # points instead), noticeably cheaper per step than sarl's attention +
+    # wider MLP stack, while still actually running on this project's data.
+    parser.add_argument('--policy', type=str, default='lstm_rl', choices=['sarl', 'cadrl', 'lstm_rl'],
+                         help="Which native CrowdNav policy to use. lstm_rl (default) has no "
+                              "attention mechanism and is noticeably cheaper per step than sarl; "
+                              "sarl is the heaviest (pairwise attention) but most expressive; cadrl "
+                              "is NOT usable in this project as-is -- its transform() asserts "
+                              "exactly 1 human_state, but this env's lidar always supplies 14, so "
+                              "it will crash with an AssertionError during training regardless of "
+                              "machine speed.")
+    parser.add_argument('--speed-samples', type=int, default=5,
+                         help='Number of discrete speed choices in the action space (default 5). '
+                              'predict() runs one forward pass per (speed,rotation) combo when not '
+                              'exploring, so this directly controls per-step cost: '
+                              'speed_samples * rotation_samples forward passes per non-random step.')
+    parser.add_argument('--rotation-samples', type=int, default=8,
+                         help='Number of discrete rotation choices in the action space (default 8, '
+                              'was 16). Same cost relationship as --speed-samples above -- halving '
+                              'this halves predict() cost with only a modest loss of steering '
+                              'resolution. Raise back to 16 if you have CPU headroom to spare.')
+    args = parser.parse_args()
+
+    num_episodes = args.num_episodes
 
     # BUGFIX (epsilon stuck high): this is not an epsilon-schedule bug —
     # it's a launch-parameter mismatch. The cosine schedule decays correctly
@@ -199,8 +281,11 @@ def train():
     # than the run you actually intend to watch finish, epsilon will still
     # be high at episode ~2000 because the schedule thinks it's only ~10%
     # done. Printing this loudly so the mismatch is visible at a glance.
-    print("\n🏁 VERSION 11.0 TRAINER — PER (NaN-safe) + Curriculum + Rich LiDAR + CSV Logging 🏁")
+    print("\n🏁 VERSION 12.0 TRAINER — PER (NaN-safe) + Batched Optimize + Curriculum + CSV Logging 🏁")
     print(f"   num_episodes for THIS run = {num_episodes}")
+    print(f"   policy                    = {args.policy}")
+    print(f"   action space              = {args.speed_samples} speeds x {args.rotation_samples} rotations "
+          f"= {args.speed_samples * args.rotation_samples} forward passes per non-random predict() call")
     print(f"   (epsilon will reach its floor at ~{int(EPS_DECAY_FRACTION * num_episodes)} episodes "
           f"— pass a different number as the first CLI arg if this isn't what you intended)\n")
 
@@ -212,8 +297,8 @@ def train():
         ('sim',    [('human_num', '14')]),
         ('action_space', [
             ('kinematics',      'unicycle'),
-            ('speed_samples',   '5'),
-            ('rotation_samples','16'),
+            ('speed_samples',   str(args.speed_samples)),
+            ('rotation_samples',str(args.rotation_samples)),
             ('sampling',        'exponential'),
             ('query_env',       'false'),
         ]),
@@ -230,6 +315,25 @@ def train():
     ('attention_dims',          '100, 100, 1'),
     ('multiagent_training',     'false'),
 ]),
+        # BUGFIX: only '[sarl]' was ever injected here, because sarl used
+        # to be the only default. When --policy cadrl became the new
+        # default, policy.configure(env_config) had no '[cadrl]' section
+        # to read mlp_dims from and crashed with NoSectionError. Adding
+        # both missing native-policy sections now so switching --policy
+        # between cadrl / sarl / lstm_rl always has a matching config,
+        # regardless of which one is selected on the command line.
+        ('cadrl', [
+            ('mlp_dims',            '150, 100, 100, 1'),
+            ('multiagent_training', 'false'),
+        ]),
+        ('lstm_rl', [
+            ('global_state_dim',    '50'),
+            ('mlp1_dims',           '150, 100, 100, 1'),
+            ('mlp2_dims',           '150, 100, 100'),
+            ('with_om',             'false'),
+            ('with_interaction_module', 'false'),
+            ('multiagent_training', 'false'),
+        ]),
         ('env',     [('time_step', '0.05')]),
         ('trainer', [('lr', '0.001')]),
     ]
@@ -240,6 +344,29 @@ def train():
             if not env_config.has_option(section, option):
                 env_config.set(section, option, value)
 
+    # The two action-space size knobs are explicit CLI choices, so force-set
+    # them even if env.config on disk already defines them — otherwise
+    # --speed-samples/--rotation-samples would silently do nothing on a
+    # machine where env.config already has these options.
+    env_config.set('action_space', 'speed_samples', str(args.speed_samples))
+    env_config.set('action_space', 'rotation_samples', str(args.rotation_samples))
+
+    # DIAGNOSTIC: this exact line would have caught the recurring
+    # "NoSectionError: No section: 'cadrl'" crash immediately, instead of
+    # needing a full traceback round-trip to diagnose. If this ever prints
+    # False, you are running a stale copy of this file that predates the
+    # policy-config-section fix -- replace train_spa_beast.py with the
+    # current version rather than debugging further from here.
+    print(f"   policy config section '[{args.policy}]' present = "
+          f"{env_config.has_section(args.policy)} "
+          f"(if this is False, this file is out of date)")
+    if not env_config.has_section(args.policy):
+        raise RuntimeError(
+            f"env_config has no '[{args.policy}]' section -- this copy of "
+            "train_spa_beast.py is missing the policy-config injection block. "
+            "Replace this file with the current version before continuing."
+        )
+
     # THE DESYNC FIX: unwrap immediately
     env          = gym.make('SpaRobotTrain-v0')
     env.configure(env_config)
@@ -248,7 +375,18 @@ def train():
     track_x, track_y = unwrapped_env._track_x, unwrapped_env._track_y
     num_waypoints     = len(track_x)
 
-    policy = policy_factory['sarl']()
+    if args.policy == 'cadrl':
+        raise RuntimeError(
+            "--policy cadrl is not usable in this project: crowd_nav/policy/cadrl.py's "
+            "transform() asserts len(state.human_states) == 1, but this environment's "
+            "lidar always supplies 14 human_states (7 track-boundary offsets x both walls). "
+            "It will crash with an AssertionError the first time predict() records a "
+            "training experience -- this isn't a config or performance issue, it's a hard "
+            "incompatibility. Use --policy lstm_rl (default, lighter) or --policy sarl "
+            "(heaviest, most expressive) instead."
+        )
+
+    policy = policy_factory[args.policy]()
     policy.configure(env_config)
     policy.set_device('cpu')
     policy.phase     = 'train'
@@ -263,7 +401,16 @@ def train():
         trainer.optimizer, step_size=500, gamma=0.5
     )
 
-    memory           = ReplayMemory(capacity=100000)
+    # PERF FIX: each stored experience holds TWO JointState snapshots
+    # (current + next), each carrying 14 ObservableState objects for the
+    # lidar points plus a FullState for the robot -- capacity=100000 means
+    # ~2.8M small Python objects alive in memory at once, on top of
+    # PyTorch and matplotlib. That's tight on 8GB total system RAM,
+    # especially if anything else is running. 30000 keeps several hours of
+    # experience (30000 steps ~= 25 min of sim time at dt=0.05s * 32-step
+    # optimize cadence) while cutting peak RAM well below the old default.
+    # Raise this back up if you confirm you have RAM to spare.
+    memory           = ReplayMemory(capacity=30000)
 
     MAX_STEPS_PER_EPISODE = 1000
     BATCH_SIZE            = 128
@@ -283,6 +430,8 @@ def train():
             'episode', 'reward', 'steps', 'epsilon',
             'best_reward', 'best_lap_steps', 'lap_counter',
             'mean_loss', 'mean_grad_norm', 'lr', 'wall_time_s',
+            'max_clean_streak',
+            't_predict_s', 't_envstep_s', 't_optimize_s',
         ])
 
     t_start = time.time()
@@ -325,6 +474,19 @@ def train():
         episode_grad_norms      = []
         had_clean_lap           = True
 
+        # DIAGNOSTIC: time spent in each phase of the step loop, so we can
+        # see exactly where wall-clock time is going (acting vs. env physics
+        # vs. optimizer). Printed once per episode below.
+        t_predict_total  = 0.0
+        t_envstep_total  = 0.0
+        t_optimize_total = 0.0
+
+        # New metric: longest streak of consecutive steps without a boundary
+        # violation this episode. Gives a finer-grained progress signal than
+        # the binary "full clean lap or nothing" Laps counter.
+        consecutive_clean_steps = 0
+        max_consecutive_clean_steps = 0
+
         while step_count < MAX_STEPS_PER_EPISODE:
             car_px    = unwrapped_env.robot.px
             car_py    = unwrapped_env.robot.py
@@ -351,8 +513,14 @@ def train():
             joint_state  = JointState(self_s, lidar_point_cloud)
             state_tuple  = (joint_state.self_state, joint_state.human_states)
 
+            t0 = time.time()
             action = policy.predict(joint_state)
+            t_predict_total += time.time() - t0
+
+            t0 = time.time()
             obs, step_reward, done, info = env.step(action)
+            t_envstep_total += time.time() - t0
+
             episode_reward += step_reward
             global_step    += 1
 
@@ -381,7 +549,9 @@ def train():
 
             # UPGRADE: optimize every 32 steps with PER
             if len(memory) > BATCH_SIZE and step_count % 32 == 0:
+                t0 = time.time()
                 result = optimize_model(memory, policy, trainer, BATCH_SIZE, global_step)
+                t_optimize_total += time.time() - t0
                 if result is not None:
                     loss, grad_norm = result
                     episode_losses.append(loss)
@@ -389,6 +559,7 @@ def train():
 
             if done:
                 had_clean_lap = False
+                consecutive_clean_steps = 0
                 # Resurrection fix: teleport + realign
                 unwrapped_env.robot.px  = track_x[unwrapped_env.closest_idx]
                 unwrapped_env.robot.py  = track_y[unwrapped_env.closest_idx]
@@ -402,6 +573,10 @@ def train():
                 unwrapped_env.robot.vy    = 15.0 * np.sin(new_heading)
                 unwrapped_env._current_speed  = 15.0
                 unwrapped_env.env_step_counter = 0
+            else:
+                consecutive_clean_steps += 1
+                if consecutive_clean_steps > max_consecutive_clean_steps:
+                    max_consecutive_clean_steps = consecutive_clean_steps
 
             step_count += 1
 
@@ -449,6 +624,8 @@ def train():
                 best_lap_steps, lap_counter,
                 f'{mean_loss:.4f}', f'{mean_grad_norm:.4f}',
                 f'{current_lr:.6f}', f'{wall_time:.1f}',
+                max_consecutive_clean_steps,
+                f'{t_predict_total:.2f}', f'{t_envstep_total:.2f}', f'{t_optimize_total:.2f}',
             ])
 
         if episode % 10 == 0:
@@ -457,6 +634,7 @@ def train():
                 "MEDIUM" if episode / num_episodes < 0.50 else
                 "HARD"
             )
+            episode_wall_time = t_predict_total + t_envstep_total + t_optimize_total
             print(
                 f"[EP {episode:04d}/{num_episodes}] "
                 f"R:{episode_reward:8.2f} | "
@@ -464,8 +642,11 @@ def train():
                 f"ε:{policy.epsilon:.3f} | "
                 f"Best:{best_reward:.2f} | "
                 f"Laps:{lap_counter} | "
+                f"CleanStreak:{max_consecutive_clean_steps:4d} | "
                 f"Phase:{curriculum_phase} | "
-                f"Loss:{mean_loss:.3f}"
+                f"Loss:{mean_loss:.3f} | "
+                f"t[predict/env/opt]:{t_predict_total:.1f}/{t_envstep_total:.1f}/{t_optimize_total:.1f}s "
+                f"(ep_total:{episode_wall_time:.1f}s)"
             )
 
     print("\n✔ Training run finished completely.")
