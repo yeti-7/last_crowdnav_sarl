@@ -215,6 +215,16 @@ class SpaCircuitEnv(CrowdSim):
         self.closest_idx      = spawn_idx
         self.env_step_counter = 0
 
+        # LAP TRACKING (new): closest_idx alone can't tell you whether the
+        # car has driven a full circuit vs. just sitting near one waypoint
+        # and jittering across the wraparound seam. _lap_progress accumulates
+        # signed waypoint advancement every step (see step()), so it only
+        # grows when the car is actually moving forward around the track,
+        # and a full lap is unambiguously "_lap_progress >= num_waypoints".
+        self._lap_start_idx      = spawn_idx
+        self._lap_progress       = 0.0
+        self._max_progress_ever  = 0.0   # furthest the car got before ending, for logging
+
         # UPGRADE: reset internal speed state
         self._current_speed = 15.0
         self._prev_omega    = 0.0
@@ -305,6 +315,7 @@ class SpaCircuitEnv(CrowdSim):
         self.robot.vy  = nn_v * np.sin(self.robot.theta)
 
         num_waypoints  = len(self._track_x)
+        prev_idx       = self.closest_idx   # BEFORE this step's update -- needed for lap progress delta
         search_window  = np.arange(self.closest_idx - 10,
                                     self.closest_idx + 40) % num_waypoints
         distances      = np.hypot(
@@ -314,6 +325,25 @@ class SpaCircuitEnv(CrowdSim):
         min_dist_local_idx = np.argmin(distances)
         self.closest_idx   = search_window[min_dist_local_idx]
         deviation          = distances[min_dist_local_idx]
+
+        # LAP TRACKING (new): shortest signed distance from prev_idx to the
+        # new closest_idx, wraparound-aware. Because the search window above
+        # only looks from -10 to +40 waypoints around the previous position,
+        # a single step's true movement can never be more than half the
+        # track away -- so this is safe from misinterpreting a legitimate
+        # wraparound (finishing the lap) as a huge backwards jump.
+        half_track  = num_waypoints / 2.0
+        raw_delta   = self.closest_idx - prev_idx
+        idx_delta   = ((raw_delta + half_track) % num_waypoints) - half_track
+        self._lap_progress      += idx_delta
+        self._max_progress_ever = max(self._max_progress_ever, self._lap_progress)
+
+        # A lap counts as complete once accumulated forward progress covers
+        # the full circuit. Using accumulated progress (not "closest_idx is
+        # near lap_start_idx") means a car that stalls/reverses near the
+        # start line and drifts back across the seam can't falsely trigger
+        # this -- it has to have actually driven all the way around.
+        lap_completed = bool(self._lap_progress >= num_waypoints)
 
         idx_next      = (self.closest_idx + 5) % num_waypoints
         track_heading = np.arctan2(
@@ -349,6 +379,17 @@ class SpaCircuitEnv(CrowdSim):
             done       = True
         elif is_wrong_way:
             r_boundary = -50.0
+            done       = True
+        elif lap_completed:
+            # LAP TRACKING (new): this is the reward signal that was
+            # completely missing before -- previously the only way an
+            # episode ended was a crash, so the policy had no terminal
+            # signal for "you did the actual goal". +200 is deliberately
+            # large relative to the per-step shaping rewards below (which
+            # top out around ~5-6/step) so finishing reliably outweighs
+            # any amount of corner-cutting the agent could have farmed
+            # along the way.
+            r_boundary = 200.0
             done       = True
         else:
             r_boundary = 0.0
@@ -386,6 +427,9 @@ class SpaCircuitEnv(CrowdSim):
         info = {
             'closest_idx'    : self.closest_idx,
             'is_out_of_bounds': is_out_of_bounds,
+            'is_wrong_way'   : is_wrong_way,
+            'lap_completed'  : lap_completed,
+            'lap_progress_frac': float(self._lap_progress / num_waypoints),
             'deviation'      : deviation,
             'speed'          : nn_v,
             'heading_error'  : heading_error,
@@ -407,8 +451,16 @@ class SpaCircuitEnv(CrowdSim):
         # only want a quick preview.
         trajectory_coords = trajectory_coords[::max(1, frame_skip)]
 
-        COLOR_TRACK_SURFACE = '#212932'
-        COLOR_BOUNDARY      = "#33a0ff"
+        # BUGFIX: this file was still calling the OLD shapely-style API
+        # (.exterior.coords, .interiors) on self.poly_track, but
+        # track_config.py's load_spa_track_geometry() now returns a plain
+        # TrackBoundary object (.exterior_x/_y, .interior_x/_y,
+        # .has_interior) -- no shapely dependency at all anymore. Using
+        # grey fill + distinct red outer / blue inner boundary colors from
+        # track_config's shared palette, as requested.
+        COLOR_TRACK_SURFACE = tc.COLOR_ROAD         # grey asphalt
+        COLOR_OUTER         = tc.COLOR_OUTER_WALL   # red
+        COLOR_INNER         = tc.COLOR_INNER_WALL   # blue
         COLOR_TRAIL_FAST    = "#086108"
         COLOR_TRAIL_SLOW    = '#ffaa00'
 
@@ -426,16 +478,15 @@ class SpaCircuitEnv(CrowdSim):
         ax_r = axes[1]
         ax.set_facecolor('#fafafa')
 
-        exterior_coords = np.array(self.poly_track.exterior.coords)
-        xo, yo = exterior_coords[:, 0], exterior_coords[:, 1]
+        tb = self.poly_track   # a TrackBoundary, not a shapely Polygon (see above)
+        xo, yo = tb.exterior_x, tb.exterior_y
         ax.fill(xo, yo, color=COLOR_TRACK_SURFACE, alpha=1.0, zorder=1)
 
-        if len(self.poly_track.interiors) > 0:
-            interior_coords = np.array(self.poly_track.interiors[0].coords)
-            xi, yi = interior_coords[:, 0], interior_coords[:, 1]
+        if tb.has_interior:
+            xi, yi = tb.interior_x, tb.interior_y
             ax.fill(xi, yi, color='#fafafa', alpha=1.0, zorder=2)
         else:
-            xi, yi = [], []
+            xi, yi = np.array([]), np.array([])
 
         def plot_clean_boundaries(ax_canvas, x_arr, y_arr, color_stroke):
             if len(x_arr) == 0:
@@ -445,18 +496,35 @@ class SpaCircuitEnv(CrowdSim):
                 dist = np.hypot(x_arr[i] - x_arr[i-1], y_arr[i] - y_arr[i-1])
                 if dist > 20.0:
                     ax_canvas.plot(current_x, current_y, color=color_stroke,
-                                   linewidth=3.0, zorder=3)
+                                   linewidth=2.0, zorder=3)
                     current_x, current_y = [x_arr[i]], [y_arr[i]]
                 else:
                     current_x.append(x_arr[i])
                     current_y.append(y_arr[i])
             if len(current_x) > 1:
                 ax_canvas.plot(current_x, current_y, color=color_stroke,
-                               linewidth=3.0, zorder=3)
+                               linewidth=2.0, zorder=3)
 
-        plot_clean_boundaries(ax, xo, yo, COLOR_BOUNDARY)
-        if len(self.poly_track.interiors) > 0:
-            plot_clean_boundaries(ax, xi, yi, COLOR_BOUNDARY)
+        # Distinct outer (red) / inner (blue) boundary colors, as requested,
+        # instead of both edges sharing one color.
+        plot_clean_boundaries(ax, xo, yo, COLOR_OUTER)
+        if tb.has_interior:
+            plot_clean_boundaries(ax, xi, yi, COLOR_INNER)
+
+        # SAFETY NET (this is what actually broke last time): everything
+        # above relied entirely on matplotlib's autoscale picking up the
+        # track polygon's coordinates. If poly_track is ever degenerate
+        # for any reason (a future bug, a bad Spa.csv edit, etc.), fill()
+        # silently draws nothing, and autoscale falls back to whatever
+        # else has real coordinates on the canvas -- which was the robot
+        # marker, hence the giant blue circle with no track at all. Set
+        # the view explicitly from self._track_x/_track_y, which are
+        # always valid (they're raw centerline data, not a derived
+        # polygon), so the view is correct regardless of what happens to
+        # poly_track.
+        margin = 60.0
+        ax.set_xlim(self._track_x.min() - margin, self._track_x.max() + margin)
+        ax.set_ylim(self._track_y.min() - margin, self._track_y.max() + margin)
 
         traj_coords = np.array(trajectory_coords)
 

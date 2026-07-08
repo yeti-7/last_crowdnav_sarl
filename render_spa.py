@@ -18,7 +18,13 @@ import os
 # ============================================================
 
 EXPORT_GIF    = False   # set True to also save a .gif alongside the .mp4
-FRAME_SKIP    = 1       # increase to 2/3 to speed up long trajectories
+# PERF FIX: was 1 (renders every single 0.05s sim step -> for a 5000-step
+# episode that's 5000 output frames, each triggering a full-canvas redraw
+# because the camera follows the car and ax.set_xlim/ylim is called every
+# frame). FRAME_SKIP=3 cuts that to ~1667 frames with barely any visible
+# difference in playback smoothness (still >8fps of underlying motion at
+# 25fps output), and is one of the biggest single wins for render time.
+FRAME_SKIP    = 3
 VIEW_WINDOW   = 80.0    # camera follow window half-size (metres)
 
 
@@ -88,20 +94,25 @@ def main():
         headings[i] = np.arctan2(dy, dx)
 
     # ── Track geometry ────────────────────────────────────────
-    x_center, y_center, poly_track, nx, ny, half_width = tc.load_spa_track_geometry()
-    exterior_coords = np.array(poly_track.exterior.coords)
-    xo, yo = exterior_coords[:, 0], exterior_coords[:, 1]
+    # BUGFIX: track_config.py's load_spa_track_geometry() now returns a
+    # plain TrackBoundary object (.exterior_x/_y, .interior_x/_y,
+    # .has_interior), not a shapely Polygon -- this file was still using
+    # the old .exterior.coords/.interiors API, which no longer exists.
+    x_center, y_center, track_boundary, nx, ny, half_width = tc.load_spa_track_geometry()
+    xo, yo = track_boundary.exterior_x, track_boundary.exterior_y
 
-    if len(poly_track.interiors) > 0:
-        interior_coords = np.array(poly_track.interiors[0].coords)
-        xi, yi = interior_coords[:, 0], interior_coords[:, 1]
+    if track_boundary.has_interior:
+        xi, yi = track_boundary.interior_x, track_boundary.interior_y
     else:
         xi, yi = np.array([]), np.array([])
 
     # ── Figure layout ─────────────────────────────────────────
+    # PERF FIX: dpi 100 -> 85 and slightly smaller canvas. Rendering/encoding
+    # cost scales with total pixel count, so this is a meaningful, mostly-
+    # invisible speedup, especially with FFMpegWriter's higher 3500 bitrate.
     has_reward = reward_history is not None and len(reward_history) > 0
     if has_reward:
-        fig = plt.figure(figsize=(16, 9), dpi=100)
+        fig = plt.figure(figsize=(13, 7.3), dpi=85)
         gs  = gridspec.GridSpec(2, 2, figure=fig,
                                  width_ratios=[3, 1],
                                  height_ratios=[3, 1],
@@ -110,31 +121,35 @@ def main():
         ax_reward = fig.add_subplot(gs[0, 1])    # reward curve
         ax_speed  = fig.add_subplot(gs[1, 1])    # speed gauge
     else:
-        fig, ax = plt.subplots(figsize=(12, 9), dpi=100)
+        fig, ax = plt.subplots(figsize=(10, 7.3), dpi=85)
 
     ax.set_facecolor('#fafafa')
 
     # ── Draw track surface ────────────────────────────────────
-    ax.fill(xo, yo, color='#212932', alpha=1.0, zorder=1)
+    ax.fill(xo, yo, color=tc.COLOR_ROAD, alpha=1.0, zorder=1)
     if len(xi) > 0:
         ax.fill(xi, yi, color='#fafafa', alpha=1.0, zorder=2)
 
-    plot_clean_boundaries(ax, xo, yo, '#ff3333')
+    plot_clean_boundaries(ax, xo, yo, tc.COLOR_OUTER_WALL)
     if len(xi) > 0:
-        plot_clean_boundaries(ax, xi, yi, '#ff3333')
+        plot_clean_boundaries(ax, xi, yi, tc.COLOR_INNER_WALL)
 
     # ── Start/finish chequered boxes ─────────────────────────
+    # half_width is now a real per-point array (Spa.csv width varies by
+    # corner), so use the width AT the start/finish line, not a track-wide
+    # scalar, for how wide the chequered pattern should span.
+    start_half_width  = float(half_width[0]) if hasattr(half_width, '__len__') else float(half_width)
     start_x, start_y = x_center[0], y_center[0]
     next_x,  next_y  = x_center[2], y_center[2]
     track_heading     = np.arctan2(next_y - start_y, next_x - start_x)
     perp_heading      = track_heading + np.pi / 2.0
-    track_total_width = half_width * 2.0
+    track_total_width = start_half_width * 2.0
     box_w             = 2.0
     box_h             = track_total_width / 12.0
 
     for row in range(2):
         for col in range(12):
-            span_dist = (col * box_h) - half_width
+            span_dist = (col * box_h) - start_half_width
             row_dist  = (row * box_w) - (box_w / 2.0)
             b_x = start_x + row_dist * np.cos(track_heading) + span_dist * np.cos(perp_heading)
             b_y = start_y + row_dist * np.sin(track_heading) + span_dist * np.sin(perp_heading)
@@ -151,17 +166,27 @@ def main():
     ax.text(start_x + 8, start_y + 8, 'S/F', color='white',
             fontsize=8, fontweight='bold', zorder=6, alpha=0.8)
 
-    # ── Speed-coloured trail (pre-built line objects, revealed per frame) ──
-    trail_lines = []
-    seg_size    = 3   # points per segment (overlap for smooth appearance)
+    # ── Speed-coloured trail ─────────────────────────────────────────────
+    # PERF FIX (this was the #1 cause of slow/laggy MP4 rendering): the old
+    # code created ONE separate matplotlib Line2D artist PER FRAME (for a
+    # 5000-frame trajectory that's 5000 live artists on the same Axes).
+    # With blit=False, matplotlib redraws every artist on the canvas on
+    # every single frame, so revealing them one at a time made total render
+    # cost grow roughly with n_frames^2 -- and each artist also costs real
+    # Python/matplotlib memory, which matters a lot on an 8GB machine.
+    # A single matplotlib.collections.LineCollection holding every segment
+    # (colours baked in up front) is ONE artist. We grow how much of it is
+    # visible each frame with .set_segments()/.set_colors(), which is a
+    # cheap array operation instead of hundreds/thousands of artist redraws.
+    from matplotlib.collections import LineCollection
+    all_segments = []
+    seg_colors   = []
     for i in range(1, n_frames):
         ratio = speeds[i] / max_speed
-        color = speed_colour(ratio)
-        seg_x = sampled_trajectory[max(0, i - seg_size):i + 1, 0]
-        seg_y = sampled_trajectory[max(0, i - seg_size):i + 1, 1]
-        line, = ax.plot(seg_x, seg_y, color=color, linewidth=2.0,
-                         alpha=0.0, zorder=5)
-        trail_lines.append(line)
+        all_segments.append([sampled_trajectory[i - 1], sampled_trajectory[i]])
+        seg_colors.append(speed_colour(ratio))
+    speed_trail = LineCollection([], linewidths=2.0, zorder=5)
+    ax.add_collection(speed_trail)
 
     # ── Robot body + heading arrow ─────────────────────────────
     init_x = sampled_trajectory[0][0] if n_frames > 0 else x_center[0]
@@ -252,9 +277,11 @@ def main():
         spd    = speeds[frame_idx]
         hdg    = headings[frame_idx]
 
-        # Reveal trail segments up to this frame
-        for i in range(min(frame_idx, len(trail_lines))):
-            trail_lines[i].set_alpha(0.9)
+        # Reveal trail segments up to this frame (one cheap array update,
+        # not N individual artist updates)
+        upto = min(frame_idx, len(all_segments))
+        speed_trail.set_segments(all_segments[:upto])
+        speed_trail.set_colors(seg_colors[:upto])
 
         # Move robot body
         robot_body.center = (cx, cy)
